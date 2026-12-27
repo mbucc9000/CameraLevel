@@ -1,15 +1,17 @@
-// CameraLevel: the level line from newer iPhones' Camera, on the iOS 6 Camera grid.
+// CameraLevel: the level line from newer iPhones' Camera, on the iOS 6 Camera preview.
 //
-// A broken line sits in the middle of the grid. The two short outer pieces stay square with the
+// A broken line sits in the middle of the preview, with Grid on or off. The two short outer pieces stay square with the
 // screen (or with the long edge when you hold the phone sideways) and the middle piece tilts as the
 // phone tilts. Within about a degree of level the middle piece snaps straight, the gaps close and
 // the whole line turns yellow.
 //
-// It lives inside PL's own grid view (PLCameraGuideView), so it shows exactly when the grid shows:
-// Grid on, photo and video mode, hidden in panorama like the grid. Like newer iPhones it only
-// appears when you're close to level, and hides when the phone points at the floor or ceiling.
-// Gravity comes from CoreMotion (gyro-fused device motion), only while the grid is on screen and
-// the Camera app is active.
+// PLCameraView only makes its grid view (PLCameraGuideView) when Grid is on, so the level is a view of
+// its own next to it, in the same container (_previewContainerView). It uses PL's own frame and hiding
+// rule for the grid (-_gridLinesFrame, -_gridLinesShouldBeHidden: photo mode only, not video or
+// panorama), so it sits exactly where the grid's centre is. Like newer iPhones it only appears when
+// you're close to level, and hides when the phone points at the floor or ceiling.
+// Gravity comes from CoreMotion (gyro-fused device motion), only while the level isn't hidden and the
+// Camera app is active.
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -33,7 +35,9 @@
 #define CLV_FLAT_HIDE   0.45  // pointing at the floor or ceiling and a horizon makes no sense
 #define CLV_SMOOTH      0.30  // low-pass factor per motion sample (60 Hz)
 
-@interface PLCameraGuideView : UIView
+@interface PLCameraView : UIView
+- (CGRect)_gridLinesFrame;
+- (BOOL)_gridLinesShouldBeHidden;
 @end
 
 @interface CLVLevelView : UIView
@@ -42,8 +46,9 @@
 @end
 
 static CMMotionManager *gMotion;
-static NSHashTable *gViews;     // level views currently in a window
+static NSHashTable *gViews;     // level views in a window and not hidden
 static BOOL gAppActive = YES;
+static char kLevelKey;          // PLCameraView -> its CLVLevelView
 
 static UIColor *CLVWhite(void) {
     return [UIColor colorWithWhite:1.0 alpha:1.0];
@@ -169,7 +174,7 @@ static void CLVSetShadowPath(UIView *p, CGFloat width) {
     return self;
 }
 
-// Centre the rig on the grid, with the line's edges on whole pixels so it's crisp when level.
+// Centre the rig on the preview, with the line's edges on whole pixels so it's crisp when level.
 - (void)clv_placeRig {
     CGFloat scale = [UIScreen mainScreen].scale;
     if (scale <= 0) {
@@ -195,14 +200,27 @@ static void CLVSetShadowPath(UIView *p, CGFloat width) {
 
 - (void)didMoveToWindow {
     [super didMoveToWindow];
+    [self clv_updateMotion];
+}
+
+- (void)setHidden:(BOOL)hidden {
+    [super setHidden:hidden];
+    [self clv_updateMotion];
+}
+
+- (void)clv_updateMotion {
     if (!gViews) {
         gViews = [NSHashTable weakObjectsHashTable];
     }
-    if (self.window) {
+    BOOL listed = [gViews containsObject:self], use = self.window && !self.hidden;
+    if (use == listed) {
+        return;
+    }
+    if (use) {
         if (!_logged) {
             _logged = YES;
-            NSLog(@"[CameraLevel] on grid %@ (in window %@)",
-                  NSStringFromCGRect(self.superview.frame),
+            NSLog(@"[CameraLevel] on preview %@ (in window %@)",
+                  NSStringFromCGRect(self.frame),
                   NSStringFromCGRect([self convertRect:self.bounds toView:nil]));
         }
         [gViews addObject:self];
@@ -320,22 +338,53 @@ static void CLVSetShadowPath(UIView *p, CGFloat width) {
 
 @end
 
-%hook PLCameraGuideView
-
-- (id)initWithFrame:(CGRect)frame {
-    self = %orig;
-    if (self) {
-        CLVLevelView *level = [[CLVLevelView alloc] initWithFrame:self.bounds];
-        [self addSubview:level];
+// Does for the level what PLCameraView does for its grid view, except for asking if Grid is on.
+static void CLVUpdate(PLCameraView *cam, BOOL resize) {
+    Ivar ivar = class_getInstanceVariable([cam class], "_previewContainerView");
+    UIView *box = ivar ? object_getIvar(cam, ivar) : nil;
+    if (!box) {
+        return;
     }
-    return self;
+    CLVLevelView *level = objc_getAssociatedObject(cam, &kLevelKey);
+    if (resize) {
+        level.frame = [cam _gridLinesFrame];
+        return;
+    }
+    BOOL hidden = [cam _gridLinesShouldBeHidden];
+    if (!level) {
+        if (hidden) {
+            return;
+        }
+        level = [[CLVLevelView alloc] initWithFrame:[cam _gridLinesFrame]];
+        objc_setAssociatedObject(cam, &kLevelKey, level, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (level.superview != box) {
+        [box addSubview:level];
+    }
+    [box bringSubviewToFront:level];
+    level.hidden = hidden;
+}
+
+%hook PLCameraView
+
+// Runs when the preview starts, the mode or Grid changes, and so on; makes, hides and raises the grid.
+- (void)_updateOverlayControls {
+    %orig;
+    CLVUpdate(self, NO);
+}
+
+- (void)_adjustPreviewViewSize {
+    %orig;
+    CLVUpdate(self, YES);
 }
 
 %end
 
 %ctor {
-    if (!objc_getClass("PLCameraGuideView")) {
-        NSLog(@"[CameraLevel] PLCameraGuideView not found, not loading");
+    Class cam = objc_getClass("PLCameraView");
+    if (![cam instancesRespondToSelector:@selector(_gridLinesFrame)] ||
+        ![cam instancesRespondToSelector:@selector(_gridLinesShouldBeHidden)]) {
+        NSLog(@"[CameraLevel] PLCameraView isn't the one this was made for, not loading");
         return;
     }
     %init;
